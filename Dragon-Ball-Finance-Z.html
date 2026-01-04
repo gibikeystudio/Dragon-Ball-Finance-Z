@@ -1,0 +1,781 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  onAuthStateChanged,
+  signInWithCustomToken
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  addDoc, 
+  onSnapshot, 
+  query, 
+  orderBy, 
+  deleteDoc, 
+  doc, 
+  serverTimestamp,
+  updateDoc
+} from 'firebase/firestore';
+import { 
+  Plus, 
+  Trash2, 
+  History, 
+  Zap, 
+  ArrowUpRight, 
+  ArrowDownLeft, 
+  Search,
+  X,
+  Save,
+  HandCoins,
+  Receipt,
+  Sparkles,
+  Bot,
+  MessageSquareQuote,
+  Star,
+  Flame,
+  CircleDollarSign,
+  Send,
+  AlertTriangle
+} from 'lucide-react';
+
+// --- Konfigurasi Firebase ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- Gemini API Helper ---
+const callGemini = async (prompt) => {
+  const apiKey = ""; // API Key will be injected by the environment
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+  
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }]
+      })
+    });
+
+    if (!response.ok) throw new Error('Gemini API Error');
+    const data = await response.json();
+    return data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  } catch (error) {
+    console.error("AI Error:", error);
+    return null;
+  }
+};
+
+// --- Komponen Utama ---
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [transactions, setTransactions] = useState([]);
+  const [loading, setLoading] = useState(true);
+  
+  // State untuk Form Tambah
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [type, setType] = useState('piutang'); 
+  const [amount, setAmount] = useState('');
+  const [person, setPerson] = useState('');
+  const [description, setDescription] = useState('');
+
+  // State untuk Delete Confirmation
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deleteTargetId, setDeleteTargetId] = useState(null);
+
+  // State untuk AI Features
+  const [naturalInput, setNaturalInput] = useState('');
+  const [isProcessingAI, setIsProcessingAI] = useState(false);
+  const [showAdviceModal, setShowAdviceModal] = useState(false);
+  const [financialAdvice, setFinancialAdvice] = useState('');
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+
+  // State untuk Cicilan / Lunasi Sebagian
+  const [showInstallmentModal, setShowInstallmentModal] = useState(false);
+  const [selectedTransaction, setSelectedTransaction] = useState(null);
+  const [installmentAmount, setInstallmentAmount] = useState('');
+
+  // State Filter
+  const [searchTerm, setSearchTerm] = useState('');
+
+  // --- Auth & Data Fetching ---
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+
+    const q = query(
+      collection(db, 'artifacts', appId, 'users', user.uid, 'transactions'),
+      orderBy('createdAt', 'desc')
+    );
+
+    const unsubscribeSnapshot = onSnapshot(q, (snapshot) => {
+      const data = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      setTransactions(data);
+      setLoading(false);
+    }, (error) => {
+      console.error("Error fetching transactions:", error);
+      setLoading(false);
+    });
+
+    return () => unsubscribeSnapshot();
+  }, [user]);
+
+  // --- Perhitungan Saldo ---
+  const { totalHutang, totalPiutang, balance } = useMemo(() => {
+    let h = 0;
+    let p = 0;
+
+    transactions.forEach(t => {
+      if (t.type === 'hutang') h += t.amount;
+      else if (t.type === 'bayar_hutang') h -= t.amount;
+
+      if (t.type === 'piutang') p += t.amount;
+      else if (t.type === 'terima_piutang') p -= t.amount;
+    });
+
+    return {
+      totalHutang: h,
+      totalPiutang: p,
+      balance: p - h
+    };
+  }, [transactions]);
+
+  // --- Handlers ---
+
+  const handleAddTransaction = async (e) => {
+    e.preventDefault();
+    if (!amount || !person) return;
+
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'transactions'), {
+        type,
+        amount: parseFloat(amount),
+        person,
+        description,
+        createdAt: serverTimestamp(),
+        isPaid: false
+      });
+      
+      setAmount('');
+      setPerson('');
+      setDescription('');
+      setNaturalInput('');
+      setShowAddModal(false);
+    } catch (error) {
+      console.error("Error adding document: ", error);
+    }
+  };
+
+  const handleDelete = (id) => {
+    // Mengganti confirm() bawaan dengan Custom Modal
+    setDeleteTargetId(id);
+    setShowDeleteModal(true);
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTargetId) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'transactions', deleteTargetId));
+      setShowDeleteModal(false);
+      setDeleteTargetId(null);
+    } catch (error) {
+      console.error("Error deleting document: ", error);
+    }
+  };
+
+  const handleTagih = (t) => {
+    // Pesan bergaya Dragon Ball
+    const message = `Oi ${t.person}! 🐉\n\nJangan lupa kembalikan Zenny sebesar ${formatRupiah(t.amount)} untuk "${t.description || 'misi rahasia'}".\n\nAku butuh energi itu buat latihan! Cepat transfer sebelum aku berubah jadi Super Saiyan! 🔥`;
+    
+    // Membuka WhatsApp dengan pesan yang sudah diketik
+    const encodedMessage = encodeURIComponent(message);
+    window.open(`https://wa.me/?text=${encodedMessage}`, '_blank');
+  };
+
+  // --- Gemini Functions ---
+
+  const processNaturalLanguage = async () => {
+    if (!naturalInput.trim()) return;
+    setIsProcessingAI(true);
+
+    const prompt = `
+      Anda adalah asisten keuangan pintar.
+      Tugas: Ekstrak informasi transaksi dari teks pengguna.
+      Teks: "${naturalInput}"
+      
+      Konteks:
+      - "Hutang" = Saya meminjam uang (Kewajiban).
+      - "Piutang" = Orang lain meminjam uang dari saya (Aset).
+      
+      Output WAJIB JSON murni (tanpa markdown) dengan format:
+      {
+        "type": "hutang" | "piutang",
+        "amount": number (dalam rupiah, tanpa titik/koma),
+        "person": string (nama orang, kapitalisasi yang benar),
+        "description": string (keterangan singkat dari teks)
+      }
+      
+      Jika ambigu, tebak yang paling masuk akal.
+    `;
+
+    const result = await callGemini(prompt);
+    setIsProcessingAI(false);
+
+    if (result) {
+      try {
+        const cleanJson = result.replace(/```json/g, '').replace(/```/g, '').trim();
+        const data = JSON.parse(cleanJson);
+        
+        if (data.amount && data.person) {
+          setType(data.type);
+          setAmount(data.amount.toString());
+          setPerson(data.person);
+          setDescription(data.description);
+        }
+      } catch (e) {
+        console.error("Gagal membaca ki pengguna.");
+      }
+    }
+  };
+
+  const getFinancialAdvice = async () => {
+    setShowAdviceModal(true);
+    setFinancialAdvice('');
+    setIsAnalyzing(true);
+
+    const prompt = `
+      Bertindaklah sebagai karakter dari anime Dragon Ball (pilih salah satu: Goku, Vegeta, atau Master Roshi).
+      
+      Gaya bicara:
+      - Jika Goku: Polos, semangat, suka makan, sering bilang "Ora Goku!".
+      - Jika Vegeta: Sombong, panggil user "Kakarot" atau "Pecundang", tapi kasih saran yang benar.
+      - Jika Master Roshi: Tua, bijak, agak genit tapi lucu.
+      
+      Analisis data Power Level Keuangan User:
+      - Total Hutang (Beban Latihan): Rp ${totalHutang}
+      - Total Piutang (Energi Tersimpan): Rp ${totalPiutang}
+      - Saldo Bersih (Power Level): Rp ${balance}
+      
+      Berikan komentar singkat (maksimal 3 kalimat). Gunakan istilah Dragon Ball (Ki, Zenny, Power Level, Super Saiyan, dll).
+    `;
+
+    const result = await callGemini(prompt);
+    setIsAnalyzing(false);
+    if (result) {
+      setFinancialAdvice(result);
+    } else {
+      setFinancialAdvice("Shenron sedang tidur. Coba panggil lagi nanti!");
+    }
+  };
+
+  // --- Handler Cicilan / Lunasi Sebagian ---
+  
+  const openInstallmentModal = (trx) => {
+    setSelectedTransaction(trx);
+    setInstallmentAmount('');
+    setShowInstallmentModal(true);
+  };
+
+  const handleSubmitInstallment = async (e) => {
+    e.preventDefault();
+    if (!installmentAmount || !selectedTransaction) return;
+
+    const cicilValue = parseFloat(installmentAmount);
+    const installmentType = selectedTransaction.type === 'hutang' ? 'bayar_hutang' : 'terima_piutang'; 
+    const autoDesc = `Transfer Ki (Cicilan) untuk: ${selectedTransaction.description || 'Misi Rahasia'}`;
+
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'transactions'), {
+        type: installmentType,
+        amount: cicilValue,
+        person: selectedTransaction.person,
+        description: autoDesc,
+        createdAt: serverTimestamp(),
+        parentId: selectedTransaction.id
+      });
+
+      setShowInstallmentModal(false);
+      setSelectedTransaction(null);
+      setInstallmentAmount('');
+    } catch (error) {
+      console.error("Error adding installment: ", error);
+    }
+  };
+
+  // Filter List
+  const filteredTransactions = transactions.filter(t => 
+    t.person.toLowerCase().includes(searchTerm.toLowerCase()) ||
+    t.description.toLowerCase().includes(searchTerm.toLowerCase())
+  );
+
+  // Helper Format Rupiah (Zenny)
+  const formatRupiah = (number) => {
+    return new Intl.NumberFormat('id-ID', {
+      style: 'currency',
+      currency: 'IDR',
+      minimumFractionDigits: 0
+    }).format(number);
+  };
+
+  // --- Render ---
+  if (loading) return (
+    <div className="flex flex-col items-center justify-center min-h-screen bg-orange-50 text-orange-600 font-bold">
+      <Zap className="animate-spin mb-4" size={48} />
+      Mengumpulkan Energi Bola Semangat...
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-orange-50 font-sans text-gray-800 pb-24 relative overflow-hidden">
+      
+      {/* Background Decor */}
+      <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[30%] bg-blue-500 rounded-full blur-[100px] opacity-20 pointer-events-none"></div>
+      <div className="absolute bottom-[-10%] right-[-10%] w-[50%] h-[30%] bg-yellow-400 rounded-full blur-[100px] opacity-20 pointer-events-none"></div>
+
+      {/* Header */}
+      <header className="bg-gradient-to-br from-orange-600 to-red-600 text-white p-6 shadow-xl rounded-b-[40px] relative overflow-hidden border-b-4 border-blue-600">
+        <div className="absolute top-2 right-2 opacity-20 transform rotate-12">
+          <Star size={140} fill="yellow" className="text-yellow-400" />
+        </div>
+        
+        <div className="relative z-10">
+          <div className="flex justify-between items-start">
+            <div>
+              <h1 className="text-3xl font-black italic tracking-tighter uppercase text-yellow-300 drop-shadow-md">
+                Keuangan Z
+              </h1>
+              <p className="text-orange-100 text-sm font-medium">Catatan Para Saiyan</p>
+            </div>
+            <button 
+              onClick={getFinancialAdvice}
+              className="bg-green-600 hover:bg-green-700 active:scale-95 border-2 border-green-400 text-white p-2 rounded-full shadow-lg transition-all flex flex-col items-center justify-center w-14 h-14"
+              title="Panggil Shenron"
+            >
+              <Bot size={24} />
+              <span className="text-[9px] font-bold mt-0.5">Shenron</span>
+            </button>
+          </div>
+          
+          <div className="mt-8 grid grid-cols-2 gap-4">
+            <div className="bg-blue-900/40 backdrop-blur-sm p-4 rounded-2xl border border-blue-400/30 shadow-inner">
+              <p className="text-blue-100 text-xs font-bold uppercase mb-1 flex items-center gap-1">
+                <ArrowUpRight size={12} /> Power Aset (Piutang)
+              </p>
+              <p className="text-xl font-black text-white">{formatRupiah(totalPiutang)}</p>
+            </div>
+            <div className="bg-red-900/40 backdrop-blur-sm p-4 rounded-2xl border border-red-400/30 shadow-inner">
+              <p className="text-red-100 text-xs font-bold uppercase mb-1 flex items-center gap-1">
+                 <ArrowDownLeft size={12} /> Beban Latihan (Hutang)
+              </p>
+              <p className="text-xl font-black text-white">{formatRupiah(totalHutang)}</p>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* Konten Utama */}
+      <main className="p-4 max-w-lg mx-auto relative z-10">
+        
+        {/* Search Bar */}
+        <div className="bg-white p-3 rounded-2xl shadow-md mb-6 flex items-center gap-3 border-2 border-blue-500">
+          <Search size={20} className="text-blue-500" />
+          <input 
+            type="text" 
+            placeholder="Cari musuh atau teman..." 
+            className="flex-1 outline-none text-gray-700 placeholder-gray-400 font-medium"
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+          />
+        </div>
+
+        {/* List Transaksi */}
+        <div className="space-y-4">
+          <h2 className="font-bold text-orange-700 flex items-center gap-2 uppercase tracking-wide">
+            <History size={20} /> Jejak Pertarungan
+          </h2>
+
+          {filteredTransactions.length === 0 ? (
+            <div className="text-center py-12 text-gray-400 bg-white/50 rounded-3xl border-2 border-dashed border-gray-300">
+              <p className="font-bold">Belum ada pertarungan.</p>
+              <p className="text-sm">Dunia sedang damai.</p>
+            </div>
+          ) : (
+            filteredTransactions.map((t) => {
+              const isHutang = t.type === 'hutang';
+              const isPiutang = t.type === 'piutang';
+              const isPaymentOut = t.type === 'bayar_hutang';
+              const isPaymentIn = t.type === 'terima_piutang';
+
+              let icon, colorClass, bgColorClass, label;
+              if (isHutang) {
+                icon = <ArrowDownLeft size={20} />;
+                colorClass = 'text-red-600';
+                bgColorClass = 'bg-red-100';
+                label = 'HUTANG (BEBAN)';
+              } else if (isPiutang) {
+                icon = <ArrowUpRight size={20} />;
+                colorClass = 'text-blue-600';
+                bgColorClass = 'bg-blue-100';
+                label = 'PIUTANG (ASET)';
+              } else if (isPaymentOut) {
+                icon = <Flame size={20} />;
+                colorClass = 'text-orange-600';
+                bgColorClass = 'bg-orange-100';
+                label = 'SERANGAN BALIK (BAYAR)';
+              } else {
+                icon = <Star size={20} />;
+                colorClass = 'text-yellow-600';
+                bgColorClass = 'bg-yellow-100';
+                label = 'ENERGI DITERIMA';
+              }
+
+              const showCicilButton = isHutang || isPiutang;
+
+              return (
+                <div key={t.id} className="bg-white p-4 rounded-2xl shadow-sm border-b-4 border-gray-200 hover:border-blue-400 transition-all flex flex-col gap-3">
+                  <div className="flex justify-between items-start">
+                    <div className="flex gap-3">
+                      <div className={`p-3 rounded-xl h-fit border-2 border-white shadow-sm ${bgColorClass} ${colorClass}`}>
+                        {icon}
+                      </div>
+                      <div>
+                        <h3 className="font-black text-gray-800 capitalize text-lg">{t.person}</h3>
+                        <div className={`inline-block px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider mb-1 ${bgColorClass} ${colorClass}`}>
+                          {label}
+                        </div>
+                        <p className="text-sm text-gray-600 line-clamp-1 italic">{t.description || 'Tanpa jejak'}</p>
+                        <p className="text-xs text-gray-400 mt-1 font-mono">
+                          {t.createdAt?.seconds ? new Date(t.createdAt.seconds * 1000).toLocaleDateString('id-ID', {
+                            day: 'numeric', month: 'short', year: 'numeric'
+                          }) : 'Baru saja'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <p className={`font-black text-lg ${colorClass}`}>
+                        {formatRupiah(t.amount)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end items-center gap-2 mt-2 pt-3 border-t border-gray-100">
+                    
+                    {/* Tombol Tagih (Hanya untuk Piutang) */}
+                    {isPiutang && (
+                       <button 
+                        onClick={() => handleTagih(t)}
+                        className="flex items-center gap-1.5 px-4 py-2 bg-green-500 text-white text-xs font-bold rounded-full hover:bg-green-600 transition-colors shadow-green-200 shadow-md uppercase tracking-wider"
+                      >
+                        <Send size={14} fill="white" />
+                        Tagih
+                      </button>
+                    )}
+
+                    {showCicilButton && (
+                      <button 
+                        onClick={() => openInstallmentModal(t)}
+                        className="flex items-center gap-1.5 px-4 py-2 bg-blue-500 text-white text-xs font-bold rounded-full hover:bg-blue-600 transition-colors shadow-blue-200 shadow-md uppercase tracking-wider"
+                      >
+                        <Zap size={14} fill="white" />
+                        Cicil
+                      </button>
+                    )}
+
+                    <button 
+                      onClick={() => handleDelete(t.id)}
+                      className="flex items-center gap-1.5 px-3 py-2 text-gray-400 hover:text-red-500 text-xs font-bold transition-colors uppercase"
+                    >
+                      <Trash2 size={14} />
+                      Hapus
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </main>
+
+      {/* Floating Action Button */}
+      <button 
+        onClick={() => setShowAddModal(true)}
+        className="fixed bottom-6 right-6 bg-gradient-to-r from-orange-500 to-red-600 text-white p-4 rounded-full shadow-2xl hover:scale-110 active:scale-95 transition-all z-20 flex items-center justify-center gap-2 border-4 border-white ring-4 ring-orange-200"
+      >
+        <Plus size={32} strokeWidth={3} />
+      </button>
+
+      {/* Modal Tambah Transaksi */}
+      {showAddModal && (
+        <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4 backdrop-blur-md">
+          <div className="bg-white rounded-[2rem] w-full max-w-md p-6 shadow-2xl animate-in fade-in zoom-in duration-200 border-4 border-orange-500 overflow-hidden relative">
+             {/* Decor */}
+             <div className="absolute top-0 left-0 w-full h-2 bg-gradient-to-r from-blue-500 via-orange-500 to-blue-500"></div>
+
+            <div className="flex justify-between items-center mb-6">
+              <h2 className="text-2xl font-black text-orange-600 uppercase italic">Catat Misi Baru</h2>
+              <button onClick={() => setShowAddModal(false)} className="text-gray-400 hover:text-red-500">
+                <X size={28} strokeWidth={3} />
+              </button>
+            </div>
+
+            {/* AI Smart Input Section */}
+            <div className="bg-blue-50 p-4 rounded-xl border-2 border-blue-200 mb-6 relative overflow-hidden group">
+              <div className="absolute top-0 right-0 p-2 opacity-10 group-hover:opacity-20 transition-opacity">
+                <Zap size={60} />
+              </div>
+              <label className="flex items-center gap-2 text-sm font-black text-blue-700 mb-2 uppercase">
+                <Sparkles size={16} />
+                Insting Ultra (AI)
+              </label>
+              <div className="flex gap-2 relative z-10">
+                <textarea
+                  className="flex-1 bg-white border border-blue-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-4 focus:ring-blue-300 resize-none h-20 font-medium"
+                  placeholder="Contoh: Bezita pinjam 100rb buat beli scouter baru"
+                  value={naturalInput}
+                  onChange={(e) => setNaturalInput(e.target.value)}
+                />
+              </div>
+              <button 
+                onClick={processNaturalLanguage}
+                disabled={isProcessingAI || !naturalInput}
+                className="w-full mt-2 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 text-white text-xs font-bold py-2 rounded-lg transition-colors flex justify-center items-center gap-2 shadow-lg uppercase tracking-widest"
+              >
+                {isProcessingAI ? 'Mencari Ki...' : '⚡ Deteksi Otomatis'}
+              </button>
+            </div>
+
+            <div className="relative my-4">
+              <div className="absolute inset-0 flex items-center">
+                <div className="w-full border-t-2 border-gray-100"></div>
+              </div>
+              <div className="relative flex justify-center text-xs">
+                <span className="bg-white px-2 text-gray-400 font-bold uppercase">Manual Mode</span>
+              </div>
+            </div>
+
+            <form onSubmit={handleAddTransaction} className="space-y-4">
+              <div className="grid grid-cols-2 gap-3 p-1 bg-gray-100 rounded-2xl">
+                <button
+                  type="button"
+                  onClick={() => setType('piutang')}
+                  className={`py-3 rounded-xl text-sm font-black uppercase transition-all ${type === 'piutang' ? 'bg-blue-500 text-white shadow-lg transform scale-105' : 'text-gray-500 hover:bg-gray-200'}`}
+                >
+                  Piutang
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setType('hutang')}
+                  className={`py-3 rounded-xl text-sm font-black uppercase transition-all ${type === 'hutang' ? 'bg-red-500 text-white shadow-lg transform scale-105' : 'text-gray-500 hover:bg-gray-200'}`}
+                >
+                  Hutang
+                </button>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-500 mb-1 ml-1 uppercase">Target (Nama)</label>
+                <input 
+                  type="text" 
+                  required
+                  className="w-full bg-gray-50 border-2 border-gray-100 rounded-xl px-4 py-3 focus:outline-none focus:border-orange-400 focus:ring-0 transition-all font-bold"
+                  placeholder="Nama Petarung..."
+                  value={person}
+                  onChange={(e) => setPerson(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-500 mb-1 ml-1 uppercase">Power Level (Rp)</label>
+                <input 
+                  type="number" 
+                  required
+                  min="0"
+                  className="w-full bg-gray-50 border-2 border-gray-100 rounded-xl px-4 py-3 focus:outline-none focus:border-orange-400 focus:ring-0 transition-all font-black text-lg text-orange-600 tracking-wider"
+                  placeholder="0"
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-500 mb-1 ml-1 uppercase">Misi (Catatan)</label>
+                <textarea 
+                  className="w-full bg-gray-50 border-2 border-gray-100 rounded-xl px-4 py-3 focus:outline-none focus:border-orange-400 focus:ring-0 transition-all resize-none font-medium"
+                  rows="2"
+                  placeholder="Keterangan..."
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                ></textarea>
+              </div>
+
+              <button 
+                type="submit"
+                className="w-full bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white font-black py-4 rounded-xl shadow-xl shadow-orange-200 active:scale-[0.98] transition-all mt-4 flex justify-center items-center gap-2 uppercase tracking-widest text-lg"
+              >
+                <Save size={24} />
+                SIMPAN!
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Cicil */}
+      {showInstallmentModal && selectedTransaction && (
+        <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4 backdrop-blur-md">
+          <div className="bg-white rounded-[2rem] w-full max-w-md p-6 shadow-2xl animate-in fade-in zoom-in duration-200 border-t-8 border-blue-500">
+            <div className="flex justify-between items-center mb-4">
+              <h2 className="text-xl font-black text-blue-900 flex items-center gap-2 uppercase italic">
+                <Receipt size={24} className="text-blue-500" />
+                Transfer Zenny
+              </h2>
+              <button onClick={() => setShowInstallmentModal(false)} className="text-gray-400 hover:text-gray-600">
+                <X size={24} />
+              </button>
+            </div>
+
+            <div className="bg-blue-50 p-4 rounded-xl mb-6 border border-blue-100">
+              <p className="text-xs text-blue-600 font-bold uppercase mb-1">
+                Target:
+              </p>
+              <h3 className="text-xl font-black text-gray-800">{selectedTransaction.person}</h3>
+              <p className="text-sm text-gray-500 mt-1 italic">"{selectedTransaction.description}"</p>
+              <div className="mt-3 pt-3 border-t border-blue-200 flex justify-between text-sm">
+                <span className="font-bold text-gray-500">Total Awal:</span>
+                <span className="font-mono font-bold text-blue-600">{formatRupiah(selectedTransaction.amount)}</span>
+              </div>
+            </div>
+
+            <form onSubmit={handleSubmitInstallment} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-gray-500 mb-1 ml-1 uppercase">Jumlah Energi (Rp)</label>
+                <input 
+                  type="number" 
+                  required
+                  min="1"
+                  max={selectedTransaction.amount * 2} 
+                  className="w-full bg-gray-50 border-2 border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-blue-500 transition-all font-black text-2xl text-blue-700 text-center"
+                  placeholder="0"
+                  value={installmentAmount}
+                  onChange={(e) => setInstallmentAmount(e.target.value)}
+                  autoFocus
+                />
+              </div>
+
+              <button 
+                type="submit"
+                className="w-full bg-blue-600 hover:bg-blue-700 text-white font-black py-4 rounded-xl shadow-lg shadow-blue-200 active:scale-[0.98] transition-all mt-2 flex justify-center items-center gap-2 uppercase tracking-widest"
+              >
+                <HandCoins size={20} />
+                KIRIM!
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Konfirmasi Hapus (Hakai) */}
+      {showDeleteModal && (
+        <div className="fixed inset-0 bg-black/80 z-[60] flex items-center justify-center p-4 backdrop-blur-sm">
+          <div className="bg-white rounded-[2rem] w-full max-w-sm p-6 shadow-2xl animate-in fade-in zoom-in duration-200 border-4 border-red-500 text-center">
+            <div className="flex justify-center mb-4">
+              <div className="bg-red-100 p-4 rounded-full">
+                <AlertTriangle size={48} className="text-red-600" />
+              </div>
+            </div>
+            
+            <h2 className="text-2xl font-black text-red-600 uppercase italic mb-2">
+              HAKAI?!
+            </h2>
+            <p className="text-gray-600 font-medium mb-6">
+              Apakah kamu yakin ingin memusnahkan data transaksi ini selamanya? Energi ini tidak akan bisa kembali!
+            </p>
+
+            <div className="grid grid-cols-2 gap-3">
+              <button 
+                onClick={() => setShowDeleteModal(false)}
+                className="py-3 px-4 bg-gray-200 hover:bg-gray-300 text-gray-700 font-bold rounded-xl transition-colors uppercase"
+              >
+                Batal
+              </button>
+              <button 
+                onClick={confirmDelete}
+                className="py-3 px-4 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl shadow-lg shadow-red-200 transition-colors uppercase flex items-center justify-center gap-2"
+              >
+                <Trash2 size={18} />
+                Musnahkan
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Advice AI (Shenron) */}
+      {showAdviceModal && (
+        <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-md">
+          <div className="bg-green-900 rounded-[2rem] w-full max-w-sm p-6 shadow-2xl animate-in fade-in zoom-in duration-200 border-2 border-green-400 relative overflow-hidden">
+             
+             {/* Shenron Glow */}
+             <div className="absolute top-[-50px] left-[-50px] w-32 h-32 bg-green-400 blur-[80px] rounded-full opacity-50 pointer-events-none"></div>
+
+             <div className="flex justify-between items-center mb-6 relative z-10">
+              <h2 className="text-2xl font-black text-green-100 flex items-center gap-2 uppercase tracking-widest drop-shadow-lg">
+                <Bot size={28} className="text-green-300" />
+                SHENRON
+              </h2>
+              <button onClick={() => setShowAdviceModal(false)} className="text-green-300 hover:text-white">
+                <X size={28} />
+              </button>
+            </div>
+            
+            <div className="min-h-[150px] flex items-center justify-center relative z-10">
+              {isAnalyzing ? (
+                <div className="flex flex-col items-center gap-4 text-green-300 animate-pulse">
+                  <div className="relative">
+                    <Star size={48} className="animate-spin text-yellow-400" fill="yellow" />
+                    <Star size={48} className="absolute top-0 left-0 animate-ping text-yellow-200 opacity-50" />
+                  </div>
+                  <p className="text-sm font-bold tracking-wider uppercase">Memanggil Naga Abadi...</p>
+                </div>
+              ) : (
+                <div className="bg-black/30 p-6 rounded-2xl text-green-50 text-base font-medium leading-relaxed relative border border-green-700/50 shadow-inner">
+                  <MessageSquareQuote size={40} className="absolute -top-3 -left-3 text-green-400/20 -z-10 transform -scale-x-100" />
+                  <p className="italic">"{financialAdvice}"</p>
+                </div>
+              )}
+            </div>
+
+            <button 
+              onClick={() => setShowAdviceModal(false)}
+              className="w-full mt-6 bg-gradient-to-r from-yellow-500 to-orange-500 hover:from-yellow-400 hover:to-orange-400 text-black font-black py-3 rounded-xl transition-all uppercase tracking-widest shadow-lg shadow-orange-900/50 relative z-10"
+            >
+              Terima Kasih, Shenron!
+            </button>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
